@@ -1,219 +1,141 @@
-# Automated-VPS-deployment-pipeline
+<div align="center">
 
-Automated CI/CD pipeline that deploys a Node.js REST API to a production VPS on every push to `main`. Zero manual steps — push code, pipeline runs, live URL updates.
+# Automated VPS Deployment Pipeline
 
-**Live:** https://api.nagar.fun  
-**Health check:** https://api.nagar.fun/health
+**Push to `main`, and GitHub Actions tests, builds, ships and health-checks a Dockerized Node.js API on a VPS behind Cloudflare.**
 
----
+[![Build, Test, Deploy](https://github.com/joue-zero/Automated-VPS-deployment-pipeline/actions/workflows/deploy.yml/badge.svg?branch=main)](https://github.com/joue-zero/Automated-VPS-deployment-pipeline/actions/workflows/deploy.yml)
+![Node.js 20](https://img.shields.io/badge/Node.js-20-339933?logo=nodedotjs&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-multi--stage-2496ED?logo=docker&logoColor=white)
+![GitHub Actions](https://img.shields.io/badge/CI%2FCD-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)
+![Apache](https://img.shields.io/badge/Apache-reverse%20proxy-D22128?logo=apache&logoColor=white)
+![Cloudflare](https://img.shields.io/badge/Cloudflare-Full%20(strict)-F38020?logo=cloudflare&logoColor=white)
 
-## What this project demonstrates
+[Live endpoint](https://api.nagar.fun) | [Health check](https://api.nagar.fun/health)
 
-- Multi-stage Docker builds producing minimal, non-root production images
-- GitHub Actions pipeline: test → build → push to Docker Hub → SSH deploy → health check
-- Automatic rollback if health check fails post-deploy
-- Apache reverse proxy with SSL termination via Cloudflare Origin Certificate
-- Cloudflare Full (Strict) mode — end-to-end encrypted with origin validation
-- UFW firewall locked to Cloudflare IP ranges only — direct VPS access blocked
-- Security headers: HSTS, X-Frame-Options, X-Content-Type-Options, Referrer-Policy
-- Rate limiting: 10 req/s per IP with burst tolerance of 20
+</div>
 
----
+![CI/CD flow: push, test, build, deploy, health check, rollback or success](docs/diagrams/cicd-flow.svg)
 
-## Architecture
+## What this demonstrates
 
-```
-Browser
-  │
-  │  TLS (Cloudflare cert)
-  ▼
-Cloudflare Edge  ←── DNS proxy, DDoS protection, WAF
-  │
-  │  TLS (Cloudflare Origin Cert — Full Strict)
-  ▼
-Apache :443  ←── reverse proxy, SSL termination, rate limiting, security headers
-  │
-  │  HTTP (localhost only)
-  ▼
-Node.js :3000  ←── application server
-```
-
-**Deploy pipeline:**
-
-```
-git push main
-     │
-     ▼
-GitHub Actions
-     ├── test       (Jest + Supertest)
-     ├── build      (Docker multi-stage → Docker Hub)
-     └── deploy     (SSH → pull image → run container → health check)
-                                                              │
-                                              pass ──────────┘
-                                              fail ──── rollback to previous image
-```
-
----
-
-## Stack
-
-| Layer | Technology |
+| Skill | Evidence |
 |---|---|
-| Runtime | Node.js 20 (Alpine) |
-| Framework | Express |
-| Container | Docker (multi-stage build) |
-| Registry | Docker Hub |
-| CI/CD | GitHub Actions |
-| Web server | Apache 2 |
-| SSL | Cloudflare Origin Certificate (Full Strict) |
-| DNS / Proxy | Cloudflare |
-| Firewall | UFW |
-| Server OS | Ubuntu 22.04 |
-| Hosting | Hetzner VPS |
+| CI/CD with GitHub Actions | Three chained jobs (`test`, `build-and-push`, `deploy`) in [`deploy.yml`](.github/workflows/deploy.yml), triggered on push to `main` or manually |
+| Test gate before release | `npm test` (Jest + Supertest) must pass before an image is built; see [`app.test.js`](app.test.js) |
+| Containerization | Multi-stage, non-root image with a `HEALTHCHECK`: [`Dockerfile`](Dockerfile), [`.dockerignore`](.dockerignore) |
+| Image tagging and registry | Images pushed to Docker Hub as `sha-<short commit>` and `latest` via `docker/metadata-action` |
+| Deployment automation over SSH | Pull, swap container, probe `/health` in one remote script (`appleboy/ssh-action`) |
+| Failure handling | A `failure()`-conditioned rollback step restarts the previous image tag (see [Limitations](#limitations) for its status) |
+| Reverse proxy and TLS | Apache vhost with a Cloudflare Origin Certificate, TLS 1.2/1.3 only, HTTP to HTTPS redirect, security headers: [`nagar.fun.conf`](nagar.fun.conf) |
+| Edge security | Cloudflare proxy in Full (strict) mode, firewall limited to Cloudflare ranges (host-side, see [Security model](#security-model)) |
+| Secrets hygiene | Credentials only via GitHub Actions secrets; `.env` files ignored by git and Docker |
 
----
+## Request path
 
-## Project structure
+![Request path: user, Cloudflare, UFW firewall, Apache, container](docs/diagrams/request-path.svg)
 
-```
-.
-├── app.js                        # Express app (exported for testing)
-├── app.test.js                   # Jest + Supertest tests
-├── Dockerfile                    # Multi-stage production build
-├── .dockerignore
-├── package.json
-├── .github/
-│   └── workflows/
-│       └── deploy.yml            # Full CI/CD pipeline
-└── RUNBOOK.md                    # Operational runbook
-```
+1. The browser opens an HTTPS connection to Cloudflare, which serves its own edge certificate.
+2. Cloudflare connects to the VPS over HTTPS. In Full (strict) mode it validates the origin certificate.
+3. The host firewall only admits ports 80 and 443 from Cloudflare IP ranges, so requests that skip Cloudflare never reach Apache.
+4. Apache terminates TLS and proxies `/` and `/health` to `http://localhost:3000`, where the container is listening.
 
----
+## Deploy flow
+
+The workflow is [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml). It runs on every push to `main` and on manual dispatch.
+
+1. **`test`**: checkout, Node 20 with npm cache, `npm ci`, `npm test`. If this fails, the later jobs are skipped.
+2. **`build-and-push`**: logs in to Docker Hub, generates tags (`sha-<short commit>` and `latest`), builds the image from the [`Dockerfile`](Dockerfile) and pushes it.
+3. **`deploy`**: SSHs to the VPS with a key from secrets and runs one script:
+   - `docker login` and `docker pull <image>:latest`
+   - `docker stop app` and `docker rm app` (errors ignored, so the first deploy works)
+   - `docker run -d --name app --restart unless-stopped -p 3000:3000 -e APP_VERSION=<commit SHA> <image>:latest`
+   - `sleep 10`, then `curl -f http://localhost:3000/health || exit 1`
+4. **Rollback**: a second step in the same job has `if: failure()`. It runs only when an earlier step in the `deploy` job failed, which includes the health check. It stops and removes `app`, then starts `<image>:sha-<github.event.before>`, the tag of the commit before the push. If that image cannot be started it prints a manual-intervention message.
+
+The container also carries its own `HEALTHCHECK` (`wget` against `/health` every 30 seconds), so `docker ps` shows health status on the host. The pipeline does not read it; the deploy decision rests on the `curl` probe.
+
+## Security model
+
+**TLS.** Two separate TLS hops. Browser to Cloudflare uses Cloudflare's certificate. Cloudflare to Apache uses a Cloudflare Origin Certificate (`SSLCertificateFile` and key paths in [`nagar.fun.conf`](nagar.fun.conf)), with Cloudflare set to Full (strict) so the origin certificate is validated. Apache accepts TLS 1.2 and 1.3 only, with ECDHE AES-GCM cipher suites, and session tickets off. Port 80 answers with a 301 to HTTPS. Apache to Node is plain HTTP over loopback.
+
+**Response headers set by Apache.** `Strict-Transport-Security` (one year, `includeSubDomains`), `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`. `X-Powered-By` is removed.
+
+**Firewall.** The author's setup restricts ports 80 and 443 to Cloudflare's published IP ranges with UFW, so the origin cannot be reached directly. These rules live on the server, not in this repository, so they are not verifiable from the code here (see [Limitations](#limitations)).
+
+**Container.** The runtime image is `node:20-alpine`, runs as a non-root user (`appuser`), and contains only production dependencies and `app.js`. Tests and `.git` are excluded by `.dockerignore`.
+
+**Secrets.** No credentials are in the code. The workflow reads them from GitHub Actions secrets. `.env` and `.env.*` are in `.gitignore`, and `.env` is in `.dockerignore`.
+
+## Required GitHub secrets
+
+Set these under Settings, Secrets and variables, Actions. No repository variables are used.
+
+| Secret | Used for |
+|---|---|
+| `DOCKERHUB_USERNAME` | Docker Hub login, and the image name (`<username>/devops-project-1`) |
+| `DOCKERHUB_TOKEN` | Docker Hub login in the runner and on the VPS |
+| `VPS_HOST` | SSH target for the deploy and rollback steps |
+| `USERNAME` | SSH user on the VPS |
+| `VPS_SSH_KEY` | Private key for that SSH user |
 
 ## Run locally
-
-**Prerequisites:** Node.js 20+, npm
 
 ```bash
 git clone https://github.com/joue-zero/Automated-VPS-deployment-pipeline
 cd Automated-VPS-deployment-pipeline
-npm install
-npm test        # run tests
-npm start       # start server on :3000
+npm ci
+npm test
+npm start            # listens on :3000
 ```
 
 ```bash
-curl http://localhost:3000/
-# {"status":"ok","version":"1.0.0"}
-
-curl http://localhost:3000/health
-# {"healthy":true}
+curl http://localhost:3000/        # {"status":"ok","version":"1.0.0"}
+curl http://localhost:3000/health  # {"healthy":true}
 ```
 
----
-
-## Run with Docker
+With Docker:
 
 ```bash
-docker build -t Automated-VPS-deployment-pipeline .
-docker run -p 3000:3000 Automated-VPS-deployment-pipeline
+docker build -t vps-pipeline-demo .
+docker run --rm -p 3000:3000 -e APP_VERSION=local vps-pipeline-demo
 ```
 
-The container:
-- Runs as a non-root user (`appuser`)
-- Exposes port 3000
-- Has a built-in `HEALTHCHECK` that polls `/health` every 30 seconds
+## Reproduce the full pipeline
 
----
+1. Fork the repository and create a Docker Hub account and access token.
+2. Prepare a Linux VPS with Docker, and a user that can run `docker` and accepts your SSH key.
+3. Install Apache and enable the modules the vhost needs: `ssl`, `proxy`, `proxy_http`, `headers`, `rewrite`, `setenvif`.
+4. Put a Cloudflare Origin Certificate and key at the paths in [`nagar.fun.conf`](nagar.fun.conf), replace `nagar.fun` with your domain, and enable the site.
+5. In Cloudflare, proxy the DNS record and set SSL/TLS to Full (strict).
+6. On the VPS firewall, allow SSH, and allow 80 and 443 only from [Cloudflare's IP ranges](https://www.cloudflare.com/ips/).
+7. Add the five secrets above to your fork.
+8. Push to `main` (or run the workflow manually) and watch the Actions tab.
 
-## CI/CD pipeline
+## Limitations
 
-The pipeline lives in `.github/workflows/deploy.yml` and has three jobs that run in sequence:
+This is a single-host demo, and some parts are weaker than a pitch would suggest. Known gaps, all from reading the code:
 
-**1. test** — installs dependencies, runs Jest suite. Pipeline fails here if any test fails. Nothing gets built or deployed with a broken test suite.
+- **Rollback has not been shown to work.** The workflow run that was meant to test it failed in the `test` job, so `deploy` never ran. Reading the script also raises problems: the rollback tag uses `github.event.before` (a full 40-character SHA) while `docker/metadata-action` `type=sha` tags default to the short form, so the tag likely does not match. The previous image is never pulled by SHA on the VPS, and `github.event.before` is empty on manual runs. The rollback step also does not re-check `/health`.
+- **Not zero downtime.** The old container is stopped before the new one starts, so there is a gap of a few seconds on every deploy.
+- **Deploys pull `latest`, not the SHA.** Two quick pushes can race, and the deployed image is not pinned to the tested commit.
+- **Firewall and server setup are not in the repo.** UFW rules, the deploy user's permissions and the Cloudflare settings are described, not codified. There is no Terraform or Ansible.
+- **Port 3000 is published on all interfaces** (`-p 3000:3000`), although Apache proxies to localhost. Docker publishes ports around UFW rules, so binding to `127.0.0.1:3000:3000` would be safer.
+- **No rate limiting in the Apache config.** There is no `mod_ratelimit` or similar directive in [`nagar.fun.conf`](nagar.fun.conf).
+- **Health-check logs are not silenced.** The first `CustomLog` line has no condition, so `/health` is still logged, and every request is logged twice.
+- **Thin test suite.** Two Jest tests cover the two routes. No linting, image scanning or smoke test against the public URL.
+- **Every push to `main` deploys**, including documentation-only changes, because the workflow has no path filter.
+- **The pipeline's health probe runs on the VPS against localhost**, so it does not exercise Cloudflare, Apache or TLS.
 
-**2. build-and-push** — builds the Docker image using a multi-stage Dockerfile, tags it with the Git SHA and `latest`, pushes to Docker Hub.
+## Project layout
 
-**3. deploy** — SSHs into the VPS as a non-root `deployer` user, pulls the new image, stops the old container, starts the new one, waits 10 seconds, then hits `/health`. If the health check fails, a rollback step fires automatically and restarts the previous image.
-
-**Secrets required** (GitHub repo → Settings → Secrets → Actions):
-
-| Secret | Description |
-|---|---|
-| `DOCKERHUB_USERNAME` | Docker Hub username |
-| `DOCKERHUB_TOKEN` | Docker Hub access token |
-| `VPS_HOST` | VPS IP address |
-| `VPS_SSH_KEY` | Private SSH key for `deployer` user |
-
----
-
-## Server setup
-
-The VPS runs Ubuntu 22.04 on Hetzner. Key configuration decisions:
-
-**Non-root deploy user** — GitHub Actions SSHs in as `deployer`, not `root`. The `deployer` user has Docker group membership but no sudo access. Blast radius of a compromised deploy key is limited.
-
-**Cloudflare Full Strict SSL** — two separate TLS connections exist: browser ↔ Cloudflare (Cloudflare's own cert) and Cloudflare ↔ VPS (Cloudflare Origin Certificate). The origin cert is validated on every request. Traffic between Apache and Node.js is localhost-only HTTP — no encryption needed on the loopback interface.
-
-**UFW firewall** — port 22 open for SSH. Ports 80 and 443 open only to Cloudflare IP ranges. Direct access to the server IP on port 80/443 is blocked — all web traffic must enter through Cloudflare.
-
-**Apache rate limiting** — `mod_ratelimit` limits each IP to 10 requests/second with a burst of 20. Returns `429 Too Many Requests` when exceeded. The `/health` endpoint is excluded from rate limiting.
-
----
-
-## API endpoints
-
-| Method | Endpoint | Description |
-|---|---|---|
-| GET | `/` | Returns app status and current version |
-| GET | `/health` | Health check — used by pipeline and monitoring |
-
-**GET /**
-```json
-{
-  "status": "ok",
-  "version": "abc1234"
-}
 ```
-
-**GET /health**
-```json
-{
-  "healthy": true
-}
+.
+├── app.js                    Express app: GET / and GET /health
+├── app.test.js               Jest + Supertest tests
+├── Dockerfile                Multi-stage, non-root build with HEALTHCHECK
+├── nagar.fun.conf            Apache vhosts (80 redirect, 443 proxy to :3000)
+├── .github/workflows/
+│   └── deploy.yml            test, build-and-push, deploy, rollback
+└── docs/diagrams/            Architecture and flow diagrams (SVG)
 ```
-
----
-
-## Dockerfile decisions
-
-The image uses a two-stage build:
-
-**Stage 1 (deps)** — installs only production dependencies (`npm ci --only=production`) in an isolated layer. Dev dependencies never make it into the final image.
-
-**Stage 2 (runner)** — copies only `node_modules` and `app.js` from stage 1. Creates a non-root user. Final image is ~60MB versus ~400MB for a naive single-stage build.
-
-The `HEALTHCHECK` instruction means `docker ps` shows container health status, and Docker will mark the container unhealthy if `/health` stops responding — giving the host OS visibility into application health, not just process health.
-
----
-
-## Security decisions
-
-| Decision | Reason |
-|---|---|
-| Non-root container user | Process running as root inside Docker is a container escape risk |
-| Multi-stage build | Dev dependencies (Jest, Supertest) never enter production image |
-| Cloudflare Full Strict | Validates origin cert — prevents CF connecting to a spoofed server |
-| UFW IP allowlist | Bypassing Cloudflare to hit VPS directly exposes the server to unfiltered traffic |
-| No credentials in code | All secrets via GitHub Actions secrets and environment variables |
-| HSTS header | Forces browsers to always use HTTPS — prevents SSL stripping attacks |
-
----
-
-## What I'd add next
-
-- [ ] Prometheus metrics endpoint + Grafana dashboard
-- [ ] Structured JSON logging with log levels
-- [ ] Staging environment with branch-based deploys
-- [ ] Terraform to provision the VPS infrastructure as code
-- [ ] Docker image vulnerability scanning in the pipeline (Trivy)
